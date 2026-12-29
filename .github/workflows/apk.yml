@@ -1,8 +1,12 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on: [workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      KEY_PASS: ${{ secrets.KEY_PASS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -12,16 +16,39 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Make the signing key (first time only)
+        run: |
+          test ${#KEY_PASS} -ge 12 || { echo "Add a secret KEY_PASS with 12 or more characters"; exit 1; }
+          if [ ! -f release.jks ]; then
+            keytool -genkeypair -keystore release.jks -alias homelink -keyalg RSA -keysize 2048 -validity 10000 -storepass:env KEY_PASS -keypass:env KEY_PASS -dname "CN=HomeLink UG, C=UG"
+            git config user.name build
+            git config user.email build@users.noreply.github.com
+            git add release.jks
+            git commit -m "Add signing key"
+            git push
+          fi
       - run: unzip -q homelink-source.zip -d app
-      - working-directory: app
+      - name: Use my AdMob codes
+        working-directory: app
+        run: |
+          sed -i 's#ca-app-pub-3940256099942544/6300978111#ca-app-pub-1221038506108904/2675884622#; s#isTesting: true#isTesting: false#' src/utils/ads.ts
+          sed -i 's#ca-app-pub-3940256099942544~3347511713#ca-app-pub-1221038506108904~5183674648#' setup_android.py
+      - name: Build
+        working-directory: app
         run: |
           npm install --legacy-peer-deps
           npx vite build
           npx cap add android
           python3 setup_android.py
           npx cap sync android
-          cd android && chmod +x gradlew && ./gradlew assembleDebug
+          sed -i "s/versionCode 1$/versionCode $GITHUB_RUN_NUMBER/" android/app/build.gradle
+          cd android && chmod +x gradlew && ./gradlew assembleRelease
+      - name: Sign
+        run: |
+          TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $TOOLS/zipalign -p 4 app/android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          $TOOLS/apksigner sign --ks release.jks --ks-pass env:KEY_PASS --out HomeLink-UG.apk aligned.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: HomeLink-APK
-          path: app/android/app/build/outputs/apk/debug/app-debug.apk
+          name: HomeLink-release
+          path: HomeLink-UG.apk
